@@ -1,1 +1,32 @@
+name = "wow-what-an-app"
+main = "worker.js"
+compatibility_date = "2024-11-01"
 
+[[d1_databases]]
+binding = "DB"
+database_name = "wow-db"
+database_id = "REMPLACE_PAR_TON_ID_D1"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "REMPLACE_PAR_TON_ID_KV"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "wow-media"
+
+[[durable_objects.bindings]]
+name = "SIGNALING"
+class_name = "Signaling"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["Signaling"]
+
+[ai]
+binding = "AI"
+
+[vars]
+FROM_EMAIL = "onboarding@resend.dev"
+GROQ_MODEL = "llama-3.3-70b-versatile"
+GEMINI_MODEL = "gemini-2.5-flash"
