@@ -2,19 +2,23 @@ name = "wow-what-an-app"
 main = "worker.js"
 compatibility_date = "2024-11-01"
 
+# ═══ Base de données D1 ═══
 [[d1_databases]]
 binding = "DB"
 database_name = "wow-db"
-database_id = "REMPLACE_PAR_TON_ID_D1"
+database_id = "6c609666-0e04-4574-a66e-c3662013c0eb"
 
+# ═══ Stockage clé-valeur KV ═══
 [[kv_namespaces]]
 binding = "KV"
-id = "REMPLACE_PAR_TON_ID_KV"
+id = "2a2f26b1d74b4443b4fdb74efc13304f"
 
+# ═══ R2 (conservé pour compatibilité, mais on utilise Backblaze B2) ═══
 [[r2_buckets]]
 binding = "MEDIA"
 bucket_name = "wow-media"
 
+# ═══ Durable Object pour WebRTC (appels) ═══
 [[durable_objects.bindings]]
 name = "SIGNALING"
 class_name = "Signaling"
@@ -23,10 +27,18 @@ class_name = "Signaling"
 tag = "v1"
 new_classes = ["Signaling"]
 
+# ═══ Workers AI (génération d'images + fallback LLM) ═══
 [ai]
 binding = "AI"
 
+# ═══ Variables d'environnement ═══
 [vars]
 FROM_EMAIL = "onboarding@resend.dev"
 GROQ_MODEL = "llama-3.3-70b-versatile"
 GEMINI_MODEL = "gemini-2.5-flash"
+
+# --- Configuration Backblaze B2 (⚠️ À REMPLIR PAR TOI) ---
+B2_KEY_ID = "COLLE_ICI_TON_KEY_ID"
+B2_APP_KEY = "COLLE_ICI_TON_APPLICATION_KEY"
+B2_BUCKET = "COLLE_ICI_LE_NOM_DE_TON_BUCKET"
+B2_ENDPOINT = "COLLE_ICI_TON_ENDPOINT"
