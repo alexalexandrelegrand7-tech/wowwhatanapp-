@@ -1,6 +1,7 @@
 name = "wow-what-an-app"
 main = "worker.js"
 compatibility_date = "2024-11-01"
+account_id = "COLLE_ICI_TON_ACCOUNT_ID"
 
 # ═══ Base de données D1 ═══
 [[d1_databases]]
