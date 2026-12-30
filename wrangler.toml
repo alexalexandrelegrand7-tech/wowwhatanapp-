@@ -14,12 +14,7 @@ database_id = "6c609666-0e04-4574-a66e-c3662013c0eb"
 binding = "KV"
 id = "2a2f26b1d74b4443b4fdb74efc13304f"
 
-# ═══ R2 (conservé pour compatibilité) ═══
-[[r2_buckets]]
-binding = "MEDIA"
-bucket_name = "wow-media"
-
-# ═══ Durable Object pour WebRTC ═══
+# ═══ Durable Object pour WebRTC (appels) ═══
 [[durable_objects.bindings]]
 name = "SIGNALING"
 class_name = "Signaling"
@@ -28,11 +23,11 @@ class_name = "Signaling"
 tag = "v1"
 new_classes = ["Signaling"]
 
-# ═══ Workers AI ═══
+# ═══ Workers AI (génération d'images + fallback LLM) ═══
 [ai]
 binding = "AI"
 
-# ═══ Variables ═══
+# ═══ Variables d'environnement ═══
 [vars]
 FROM_EMAIL = "onboarding@resend.dev"
 GROQ_MODEL = "llama-3.3-70b-versatile"
