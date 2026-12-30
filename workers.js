@@ -1,6 +1,26 @@
 const uid=()=>crypto.randomUUID();const now=()=>Date.now();
 const J=(d,s=200)=>new Response(JSON.stringify(d),{status:s,headers:{"Content-Type":"application/json"}});
 
+// ═══ Backblaze B2 — signature AWS SigV4 ═══
+async function sha256Hex(data){const buf=typeof data==="string"?new TextEncoder().encode(data):data;const h=await crypto.subtle.digest("SHA-256",buf);return Array.from(new Uint8Array(h)).map(b=>b.toString(16).padStart(2,"0")).join("")}
+async function hmac(key,data){const k=typeof key==="string"?new TextEncoder().encode(key):key;const d=typeof data==="string"?new TextEncoder().encode(data):data;const imp=await crypto.subtle.importKey("raw",k,{name:"HMAC",hash:"SHA-256"},false,["sign"]);return new Uint8Array(await crypto.subtle.sign("HMAC",imp,d))}
+async function hmacHex(key,data){const s=await hmac(key,data);return Array.from(s).map(b=>b.toString(16).padStart(2,"0")).join("")}
+async function getSigKey(secret,dateStamp,region,service){const kDate=await hmac("AWS4"+secret,dateStamp);const kRegion=await hmac(kDate,region);const kService=await hmac(kRegion,service);return await hmac(kService,"aws4_request")}
+async function b2Request(env,method,key,body,contentType){
+const region=env.B2_ENDPOINT.split(".")[1];const service="s3";const host=`${env.B2_BUCKET}.${env.B2_ENDPOINT}`;const path="/"+key;
+const dt=new Date();const dateStamp=dt.toISOString().slice(0,10).replace(/-/g,"");const amzDate=dateStamp+"T"+dt.toISOString().slice(11,19).replace(/:/g,"")+"Z";
+let payloadHash="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";let bodyToSend=null;
+if(body!==null&&body!==undefined){if(typeof body==="string"){payloadHash=await sha256Hex(body);bodyToSend=body}else if(body instanceof ArrayBuffer||body instanceof Uint8Array){payloadHash=await sha256Hex(body);bodyToSend=body}else{const buf=await new Response(body).arrayBuffer();payloadHash=await sha256Hex(buf);bodyToSend=buf}}
+const canonicalHeaders=`host:${host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;const signedHeaders="host;x-amz-content-sha256;x-amz-date";
+const canonicalRequest=`${method}\n${path}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+const credScope=`${dateStamp}/${region}/${service}/aws4_request`;const stringToSign=`AWS4-HMAC-SHA256\n${amzDate}\n${credScope}\n${await sha256Hex(canonicalRequest)}`;
+const sigKey=await getSigKey(env.B2_APP_KEY,dateStamp,region,service);const signature=await hmacHex(sigKey,stringToSign);
+const auth=`AWS4-HMAC-SHA256 Credential=${env.B2_KEY_ID}/${credScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+const headers={"x-amz-date":amzDate,"x-amz-content-sha256":payloadHash,"Authorization":auth};if(contentType)headers["Content-Type"]=contentType;
+return fetch(`https://${host}${path}`,{method,headers,body:bodyToSend})}
+async function b2Put(env,key,data,contentType){return b2Request(env,"PUT",key,data,contentType||"application/octet-stream")}
+async function b2Get(env,key){return b2Request(env,"GET",key,null,null)}
+
 export class Signaling{constructor(){this.s=new Map()}async fetch(req){if(req.headers.get("Upgrade")!=="websocket")return new Response("WS",{status:400});const u=new URL(req.url).searchParams.get("userId");if(!u)return new Response("uid",{status:400});const{0:cl,1:sv}=new WebSocketPair();sv.accept();this.s.set(u,sv);this._b({type:"peer-joined",userId:u},sv);sv.addEventListener("message",e=>{try{const d=JSON.parse(e.data);if(d.to){const t=this.s.get(d.to);if(t)try{t.send(JSON.stringify({...d,from:u}))}catch{}}else this._b({...d,from:u},sv)}catch{}});sv.addEventListener("close",()=>{this.s.delete(u);this._b({type:"peer-left",userId:u},sv)});return new Response(null,{status:101,webSocket:cl})}_b(m,x){const p=JSON.stringify(m);for(const w of this.s.values())if(w!==x)try{w.send(p)}catch{}}}
 
 export default{async fetch(req,env){const url=new URL(req.url),p=url.pathname;
@@ -13,7 +33,7 @@ if(!p.startsWith("/api/"))return new Response("Not found",{status:404});
 try{return await api(req,env,url)}catch(e){console.error(e);return J({error:e.message},500)}}};
 
 async function api(req,env,url){
-const p=url.pathname,m=req.method,DB=env.DB,KV=env.KV,R2=env.MEDIA;
+const p=url.pathname,m=req.method,DB=env.DB,KV=env.KV;
 
 if(p==="/api/auth/request-code"&&m==="POST"){const{email}=await req.json();if(!email||!/^\S+@\S+\.\S+$/.test(email))return J({error:"Email invalide"},400);const code=String(Math.floor(100000+Math.random()*900000));await DB.prepare("INSERT INTO auth_codes(email,code,expires_at) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET code=excluded.code,expires_at=excluded.expires_at").bind(email.toLowerCase(),code,now()+600000).run();await sendEmail(env,email,code);return J({ok:true})}
 if(p==="/api/auth/verify-code"&&m==="POST"){const{email,code}=await req.json();const e=email.toLowerCase();const row=await DB.prepare("SELECT * FROM auth_codes WHERE email=?").bind(e).first();if(!row||row.code!==code||row.expires_at<now())return J({error:"Code invalide"},400);await DB.prepare("DELETE FROM auth_codes WHERE email=?").bind(e).run();let user=await DB.prepare("SELECT * FROM users WHERE email=?").bind(e).first();if(!user){const id=uid();await DB.prepare("INSERT INTO users(id,email,created_at,updated_at) VALUES(?,?,?,?)").bind(id,e,now(),now()).run();user=await DB.prepare("SELECT * FROM users WHERE id=?").bind(id).first()}const token=uid();await KV.put(`session:${token}`,user.id,{expirationTtl:2592000});return J({token,user})}
@@ -21,10 +41,10 @@ if(p==="/api/auth/verify-code"&&m==="POST"){const{email,code}=await req.json();c
 const tk=(req.headers.get("Authorization")||"").replace("Bearer ","");let userId=tk?await KV.get(`session:${tk}`):null;const auth=()=>{if(!userId)throw new Error("Unauthorized")};
 
 if(p==="/api/me"&&m==="GET"){auth();return J({user:await DB.prepare("SELECT * FROM users WHERE id=?").bind(userId).first()})}
-if(p==="/api/me"&&m==="PUT"){auth();const b=await req.json();if(!b.first_name||!b.last_name)return J({error:"Prénom et nom requis"},400);await DB.prepare("UPDATE users SET first_name=?,last_name=?,bio=?,avatar_url=?,public_key=?,updated_at=? WHERE id=?").bind(b.first_name,b.last_name,b.bio||null,b.avatar_url||null,b.public_key||null,now(),userId).run();return J({ok:true})}
+if(p==="/api/me"&&m==="PUT"){auth();const b=await req.json();if(!b.first_name||!b.last_name)return J({error:"Prénom et nom requis"},400);await DB.prepare("UPDATE users SET first_name=?,last_name=?,bio=?,avatar_url=?,public_key=?,username=?,updated_at=? WHERE id=?").bind(b.first_name,b.last_name,b.bio||null,b.avatar_url||null,b.public_key||null,b.username||null,now(),userId).run();return J({ok:true})}
 
-if(p==="/api/upload"&&m==="POST"){auth();const form=await req.formData();const file=form.get("file");if(!file)return J({error:"Aucun fichier"},400);const key=`media/${uid()}/${file.name.replace(/[^\w.\-]/g,"_")}`;await R2.put(key,file.stream(),{httpMetadata:{contentType:file.type||"application/octet-stream"}});return J({url:`/api/media/${key}`,name:file.name,size:file.size})}
-if(p.startsWith("/api/media/")&&m==="GET"){const obj=await R2.get(p.slice(11));if(!obj)return J({error:"Not found"},404);return new Response(obj.body,{headers:{"Content-Type":obj.httpMetadata?.contentType||"application/octet-stream","Cache-Control":"public,max-age=31536000"}})}
+if(p==="/api/upload"&&m==="POST"){auth();const form=await req.formData();const file=form.get("file");if(!file)return J({error:"Aucun fichier"},400);const key=`media/${uid()}/${file.name.replace(/[^\w.\-]/g,"_")}`;const buf=await file.arrayBuffer();const r=await b2Put(env,key,buf,file.type||"application/octet-stream");if(!r.ok)return J({error:"Upload échoué : "+await r.text()},500);return J({url:`/api/media/${key}`,name:file.name,size:file.size})}
+if(p.startsWith("/api/media/")&&m==="GET"){const key=p.slice(11);const r=await b2Get(env,key);if(!r.ok)return J({error:"Not found"},404);return new Response(r.body,{headers:{"Content-Type":r.headers.get("Content-Type")||"application/octet-stream","Cache-Control":"public,max-age=31536000"}})}
 
 if(p==="/api/conversations"&&m==="GET"){auth();const rows=await DB.prepare(`SELECT c.*,cm.pinned,cm.favorite,cm.archived,cm.blocked,cm.muted,cm.last_read_at,(SELECT content FROM messages WHERE conversation_id=c.id ORDER BY created_at DESC LIMIT 1) AS last_message,(SELECT type FROM messages WHERE conversation_id=c.id ORDER BY created_at DESC LIMIT 1) AS last_type,(SELECT created_at FROM messages WHERE conversation_id=c.id ORDER BY created_at DESC LIMIT 1) AS last_at,(SELECT COUNT(*) FROM messages WHERE conversation_id=c.id AND created_at>cm.last_read_at AND sender_id!=?) AS unread,(SELECT user_id FROM conversation_members WHERE conversation_id=c.id AND user_id!=?) AS other_id FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=? ORDER BY cm.pinned DESC,last_at DESC`).bind(userId,userId,userId).all();for(const c of rows.results)if(c.other_id)c.contact=await DB.prepare("SELECT id,first_name,last_name,avatar_url,public_key FROM users WHERE id=?").bind(c.other_id).first();return J({conversations:rows.results})}
 if(p==="/api/conversations/start"&&m==="POST"){auth();const{email}=await req.json();const other=await DB.prepare("SELECT * FROM users WHERE email=?").bind(email.toLowerCase()).first();if(!other)return J({error:"Utilisateur introuvable"},404);if(other.id===userId)return J({error:"Impossible"},400);const ex=await DB.prepare(`SELECT c.id FROM conversations c JOIN conversation_members m1 ON m1.conversation_id=c.id AND m1.user_id=? JOIN conversation_members m2 ON m2.conversation_id=c.id AND m2.user_id=? WHERE c.type='direct'`).bind(userId,other.id).first();if(ex)return J({conversation_id:ex.id});const cid=uid();await DB.batch([DB.prepare("INSERT INTO conversations(id,type,created_at) VALUES(?,?,?)").bind(cid,"direct",now()),DB.prepare("INSERT INTO conversation_members(conversation_id,user_id,joined_at) VALUES(?,?,?)").bind(cid,userId,now()),DB.prepare("INSERT INTO conversation_members(conversation_id,user_id,joined_at) VALUES(?,?,?)").bind(cid,other.id,now())]);return J({conversation_id:cid})}
@@ -46,11 +66,10 @@ if(p==="/api/typing"&&m==="GET"){auth();const l=await KV.list({prefix:`typing:${
 if(p==="/api/presence"&&m==="POST"){auth();await KV.put(`presence:${userId}`,String(now()),{expirationTtl:60});return J({ok:true})}
 if(p==="/api/ice"){const s=[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun1.l.google.com:19302"}];if(env.TURN_URL)s.push({urls:env.TURN_URL,username:env.TURN_USER,credential:env.TURN_PASS});return J({iceServers:s})}
 
-if(p==="/api/backup"&&m==="POST"){auth();const convs=await DB.prepare("SELECT c.id,c.type,c.name FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=?").bind(userId).all();const data={user_id:userId,created_at:now(),conversations:[]};for(const c of convs.results){const msgs=await DB.prepare("SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at ASC").bind(c.id).all();data.conversations.push({...c,messages:msgs.results})}const serialized=JSON.stringify(data);const key=`backups/${userId}/${now()}.json`;await R2.put(key,serialized,{httpMetadata:{contentType:"application/json"}});await DB.prepare("INSERT INTO backups(id,user_id,r2_key,created_at,size) VALUES(?,?,?,?,?)").bind(uid(),userId,key,now(),serialized.length).run();return J({ok:true,key})}
+if(p==="/api/backup"&&m==="POST"){auth();const convs=await DB.prepare("SELECT c.id,c.type,c.name FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id AND cm.user_id=?").bind(userId).all();const data={user_id:userId,created_at:now(),conversations:[]};for(const c of convs.results){const msgs=await DB.prepare("SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at ASC").bind(c.id).all();data.conversations.push({...c,messages:msgs.results})}const serialized=JSON.stringify(data);const key=`backups/${userId}/${now()}.json`;const r=await b2Put(env,key,serialized,"application/json");if(!r.ok)return J({error:"Backup échoué"},500);await DB.prepare("INSERT INTO backups(id,user_id,r2_key,created_at,size) VALUES(?,?,?,?,?)").bind(uid(),userId,key,now(),serialized.length).run();return J({ok:true,key})}
 if(p==="/api/backups"&&m==="GET"){auth();const rows=await DB.prepare("SELECT * FROM backups WHERE user_id=? ORDER BY created_at DESC LIMIT 50").bind(userId).all();return J({backups:rows.results})}
-const bkr=p.match(/^\/api\/backups\/([^/]+)\/download$/);if(bkr&&m==="GET"){auth();const b=await DB.prepare("SELECT * FROM backups WHERE id=? AND user_id=?").bind(bkr[1],userId).first();if(!b)return J({error:"Not found"},404);const obj=await R2.get(b.r2_key);if(!obj)return J({error:"Missing"},404);return new Response(obj.body,{headers:{"Content-Type":"application/json","Content-Disposition":`attachment;filename="wow-backup-${b.created_at}.json"`}})}
+const bkr=p.match(/^\/api\/backups\/([^/]+)\/download$/);if(bkr&&m==="GET"){auth();const b=await DB.prepare("SELECT * FROM backups WHERE id=? AND user_id=?").bind(bkr[1],userId).first();if(!b)return J({error:"Not found"},404);const r=await b2Get(env,b.r2_key);if(!r.ok)return J({error:"Missing"},404);return new Response(r.body,{headers:{"Content-Type":"application/json","Content-Disposition":`attachment;filename="wow-backup-${b.created_at}.json"`}})}
 
-// ═══ IA WOWWIKI — multi-provider + images + 200 msg ═══
 if(p==="/api/ai/history"&&m==="GET"){auth();return J({messages:await KV.get(`ai:${userId}`,"json")||[]})}
 if(p==="/api/ai/clear"&&m==="POST"){auth();await KV.delete(`ai:${userId}`);return J({ok:true})}
 if(p==="/api/ai/chat"&&m==="POST"){
@@ -64,13 +83,13 @@ if(p==="/api/ai/chat"&&m==="POST"){
   try{
     const result=await callAI(env,[{role:"system",content:AI_PROMPT},...hist]);
     let reply=result.reply;
-    // Détection d'intention image
     if(reply.startsWith("IMAGE_GENERATE:")){
       const imgPrompt=reply.replace("IMAGE_GENERATE:","").trim();
       if(!env.AI)throw new Error("Binding AI manquant pour images");
       const img=await env.AI.run("@cf/stabilityai/stable-diffusion-xl-base-1.0",{prompt:imgPrompt});
       const imgKey=`ai-img/${uid()}.png`;
-      await R2.put(imgKey,img,{httpMetadata:{contentType:"image/png"}});
+      const r=await b2Put(env,imgKey,img,"image/png");
+      if(!r.ok)throw new Error("Image upload échoué");
       const imgUrl=`/api/media/${imgKey}`;
       const nice=`🎨 Voilà ! Mon pinceau magique a dessiné ça pour toi ✨ *(prompt : ${imgPrompt})*`;
       hist.push({role:"assistant",content:nice});
@@ -88,10 +107,8 @@ if(p==="/api/ai/chat"&&m==="POST"){
 
 return J({error:"Route inconnue"},404);}
 
-// ═══ Appel multi-provider IA ═══
 async function callAI(env,messages){
   const errors=[];
-  // 1. Groq (rapide, contexte 128k → 200 msg OK)
   if(env.GROQ_API_KEY){
     try{
       const r=await fetch("https://api.groq.com/openai/v1/chat/completions",{
@@ -105,11 +122,10 @@ async function callAI(env,messages){
       if(reply)return{reply,provider:"groq"};
     }catch(e){errors.push("groq:"+e.message)}
   }
-  // 2. Google Gemini (contexte 1M → 200 msg OK)
   if(env.GEMINI_API_KEY){
     try{
       const contents=messages.map(msg=>({role:msg.role==="assistant"?"model":"user",parts:[{text:msg.content}]}));
-      const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL||"gemini-1.5-flash"}:generateContent?key=${env.GEMINI_API_KEY}`,{
+      const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_MODEL||"gemini-2.5-flash"}:generateContent?key=${env.GEMINI_API_KEY}`,{
         method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({contents,generationConfig:{temperature:0.9,maxOutputTokens:1024}})
       });
@@ -119,7 +135,6 @@ async function callAI(env,messages){
       if(reply)return{reply,provider:"gemini"};
     }catch(e){errors.push("gemini:"+e.message)}
   }
-  // 3. Cloudflare Workers AI (fallback, contexte 8k → limiter l'historique)
   if(env.AI){
     try{
       const sys=messages[0];
@@ -172,7 +187,6 @@ self.addEventListener("install",e=>e.waitUntil(caches.open(CACHE).then(c=>c.addA
 self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
 self.addEventListener("fetch",e=>{if(e.request.url.includes("/api/"))return;
 e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).then(res=>{if(res.ok)caches.open(CACHE).then(c=>c.put(e.request,res.clone()));return res;})));});`;
-
 const HTML=`<!doctype html>
 <html lang="fr" data-theme="dark"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
@@ -267,7 +281,7 @@ button.ghost{background:transparent;color:var(--text);border:1px solid var(--bor
 <div id="splash"><div class="splash-logo">💬</div><h1 id="splash-title"></h1><p class="splash-sub">Développé par <b>A.international studio</b></p><p class="splash-sub sm">🔒 Messagerie chiffrée de bout en bout</p></div>
 <div id="app">
 <section id="view-auth" class="view hidden"><div class="auth"><h2>👋 Bienvenue</h2><p class="muted">Connexion par e-mail. Aucun numéro de téléphone. 🔒</p><input id="email" type="email" placeholder="ton@email.com" autocomplete="email"><button id="btn-send-code" type="button">Recevoir mon code</button><div id="code-step" class="hidden" style="display:flex;flex-direction:column;gap:14px"><input id="code" inputmode="numeric" maxlength="6" placeholder="000000" style="text-align:center;letter-spacing:8px;font-size:22px"><button id="btn-verify" type="button">Vérifier</button></div><p id="auth-msg" class="muted"></p></div></section>
-<section id="view-profile" class="view hidden"><div class="auth"><h2>👤 Ton profil</h2><input id="p-first" placeholder="Prénom *"><input id="p-last" placeholder="Nom *"><textarea id="p-bio" placeholder="Bio" rows="2">Disponible sur Wow, what an app!</textarea><label style="display:block;padding:14px;border-radius:10px;background:var(--panel2);border:1px dashed var(--border);cursor:pointer;text-align:center">📷 Choisir une photo<input id="p-avatar" type="file" accept="image/*" hidden></label><button id="btn-profile" type="button">Enregistrer</button></div></section>
+<section id="view-profile" class="view hidden"><div class="auth"><h2>👤 Ton profil</h2><input id="p-first" placeholder="Prénom *"><input id="p-last" placeholder="Nom *"><input id="p-username" placeholder="@pseudo (ton numéro de compte)"><textarea id="p-bio" placeholder="Bio" rows="2">Disponible sur Wow, what an app!</textarea><label style="display:block;padding:14px;border-radius:10px;background:var(--panel2);border:1px dashed var(--border);cursor:pointer;text-align:center">📷 Choisir une photo<input id="p-avatar" type="file" accept="image/*" hidden></label><button id="btn-profile" type="button">Enregistrer</button></div></section>
 <section id="view-list" class="view hidden">
 <header class="topbar"><h2>💬 Wow, what an app!</h2><button id="btn-ai" class="ai-btn" title="WowWiki AI">🤖</button><button id="btn-backup" title="Sauvegarder">💾</button><button id="btn-theme" title="Thème">🌓</button><button id="btn-me" title="Profil">👤</button><button id="btn-logout" title="Déconnexion">⎋</button></header>
 <div class="filters"><button data-filter="all" class="active">Toutes</button><button data-filter="unread">Non lues</button><button data-filter="favorite">★ Favoris</button><button data-filter="archived">📥 Archivées</button><button data-filter="blocked">🚫 Bloquées</button></div>
@@ -302,7 +316,7 @@ $("#btn-verify").onclick=async()=>{const email=$("#email").value.trim(),code=$("
 
 let newAvatar=null;
 $("#p-avatar").onchange=async e=>{const f=e.target.files[0];if(!f)return;const fd=new FormData();fd.append("file",f);try{const{url}=await api("/upload",{method:"POST",body:fd});newAvatar=url;e.target.parentElement.textContent="✅ Photo prête";e.target.parentElement.style.borderStyle="solid"}catch(err){toast(err.message)}};
-$("#btn-profile").onclick=async()=>{const first_name=$("#p-first").value.trim(),last_name=$("#p-last").value.trim(),bio=$("#p-bio").value.trim();if(!first_name||!last_name)return toast("Prénom et nom requis");try{await api("/me",{method:"PUT",body:JSON.stringify({first_name,last_name,bio,avatar_url:newAvatar||me.avatar_url,public_key:myPubKeyRaw})});me=(await api("/me")).user;await goToList()}catch(e){toast(e.message)}};
+$("#btn-profile").onclick=async()=>{const first_name=$("#p-first").value.trim(),last_name=$("#p-last").value.trim(),bio=$("#p-bio").value.trim(),username=$("#p-username").value.trim();if(!first_name||!last_name)return toast("Prénom et nom requis");try{await api("/me",{method:"PUT",body:JSON.stringify({first_name,last_name,bio,avatar_url:newAvatar||me.avatar_url,public_key:myPubKeyRaw,username})});me=(await api("/me")).user;await goToList()}catch(e){toast(e.message)}};
 
 async function goToList(){isAI=false;show("list");await renderList();api("/presence",{method:"POST"}).catch(()=>{});if(presenceTimer)clearInterval(presenceTimer);presenceTimer=setInterval(()=>api("/presence",{method:"POST"}).catch(()=>{}),30000)}
 async function renderList(){const{conversations}=await api("/conversations");convs=conversations;const list=$("#conv-list");list.innerHTML="";const flt=conversations.filter(c=>{if(filter==="all")return!c.archived&&!c.blocked;if(filter==="unread")return c.unread>0&&!c.archived&&!c.blocked;if(filter==="favorite")return c.favorite&&!c.archived&&!c.blocked;if(filter==="archived")return c.archived;if(filter==="blocked")return c.blocked;return true});if(!flt.length){list.innerHTML='<li style="padding:40px;text-align:center;color:var(--muted)">Aucune conversation. Clique sur + ou 🤖</li>';return}
